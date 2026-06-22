@@ -1,0 +1,5 @@
+# Defaults for bin/gpu-status.
+device_root: /sys/class/drm
+memory_threshold_mb: 4096
+temperature_threshold_c: 80
+fail_on_threshold: false
