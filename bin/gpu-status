@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo_root=$(cd -- "$script_dir/.." && pwd)
+# shellcheck source=../lib/gpu.sh
+. "$repo_root/lib/gpu.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: gpu-status [options]
+
+Report GPU memory and temperature from Linux sysfs.
+
+Options:
+  --config PATH                 YAML config file
+  --device-root PATH            DRM card directory
+  --memory-threshold-mb N       Memory warning threshold in MiB
+  --temperature-threshold-c N   Temperature warning threshold in Celsius
+  --fail-on-threshold           Exit 1 when any threshold is reached
+  -h, --help                    Show this help
+EOF
+}
+
+require_value() {
+  if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+    printf 'missing value for %s\n' "$1" >&2
+    exit 2
+  fi
+}
+
+config_file=${GPU_STATUS_CONFIG:-$repo_root/config/gpu-status.yml}
+device_root=
+memory_threshold_mb=
+temperature_threshold_c=
+fail_on_threshold=
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --config)
+      require_value "$1" "${2-}"
+      config_file=$2
+      shift 2
+      ;;
+    --device-root)
+      require_value "$1" "${2-}"
+      device_root=$2
+      shift 2
+      ;;
+    --memory-threshold-mb)
+      require_value "$1" "${2-}"
+      memory_threshold_mb=$2
+      shift 2
+      ;;
+    --temperature-threshold-c)
+      require_value "$1" "${2-}"
+      temperature_threshold_c=$2
+      shift 2
+      ;;
+    --fail-on-threshold)
+      fail_on_threshold=true
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      printf 'unknown option: %s\n' "$1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+config_or_default() {
+  local key=$1
+  local fallback=$2
+  local value
+  value=$(gpu_config_value "$config_file" "$key" || true)
+  if [ -n "$value" ]; then
+    printf '%s\n' "$value"
+  else
+    printf '%s\n' "$fallback"
+  fi
+}
+
+if [ -z "$device_root" ]; then
+  device_root=$(config_or_default device_root /sys/class/drm)
+fi
+if [ -z "$memory_threshold_mb" ]; then
+  memory_threshold_mb=$(config_or_default memory_threshold_mb 4096)
+fi
+if [ -z "$temperature_threshold_c" ]; then
+  temperature_threshold_c=$(config_or_default temperature_threshold_c 80)
+fi
+if [ -z "$fail_on_threshold" ]; then
+  fail_on_threshold=$(config_or_default fail_on_threshold false)
+fi
+
+gpu_positive_int "$memory_threshold_mb" || {
+  printf 'invalid memory threshold: %s\n' "$memory_threshold_mb" >&2
+  exit 2
+}
+gpu_positive_int "$temperature_threshold_c" || {
+  printf 'invalid temperature threshold: %s\n' "$temperature_threshold_c" >&2
+  exit 2
+}
+case "$fail_on_threshold" in
+  true|false) ;;
+  *)
+    printf 'invalid fail_on_threshold: %s\n' "$fail_on_threshold" >&2
+    exit 2
+    ;;
+esac
+
+if [ ! -d "$device_root" ]; then
+  printf 'device root not found: %s\n' "$device_root" >&2
+  exit 1
+fi
+
+lines=()
+breaches=0
+found=0
+
+while IFS= read -r card; do
+  found=1
+  name=${card##*/}
+  memory_mb=$(gpu_memory_mb "$card" || true)
+  temp_c=$(gpu_temp_c "$card" || true)
+  status=$(gpu_threshold_state "$memory_mb" "$temp_c" "$memory_threshold_mb" "$temperature_threshold_c")
+  if [ "$status" != "ok" ]; then
+    breaches=$((breaches + 1))
+  fi
+  lines+=("$name memory_mb=$memory_mb temp_c=$temp_c status=$status")
+done < <(gpu_list_cards "$device_root")
+
+if [ "$found" -eq 0 ]; then
+  printf 'no GPUs found under %s\n' "$device_root"
+  exit 1
+fi
+
+for line in "${lines[@]}"; do
+  printf '%s\n' "$line"
+done
+
+if [ "$fail_on_threshold" = "true" ] && [ "$breaches" -gt 0 ]; then
+  exit 1
+fi
+exit 0
